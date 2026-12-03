@@ -1,431 +1,514 @@
+"""
+Persona-driven document intelligence pipeline (Adobe India Hackathon, Challenge 1B).
 
-import json
-import os
-import fitz  # PyMuPDF
-from sentence_transformers import SentenceTransformer, util
-import torch
+Stages:
+  1. Layout analysis (1A): YOLOv11 DocLayNet finds titles and section headers on
+     every page; headers are assigned H1-H3 levels from their font styling.
+  2. Sectioning: the text between one heading and the next (across pages) becomes
+     a section, split into paragraphs using PyMuPDF text blocks.
+  3. Ranking: persona + job are embedded as one query and sections are ranked by
+     cosine similarity with a static MRL sentence-embedding model.
+  4. Refinement: the paragraphs of the top sections are re-ranked to pick the most
+     relevant excerpt.
+
+Heavy ML imports (torch, ultralytics, sentence-transformers) are deferred to the
+functions that need them so the text-processing logic can be tested without them.
+"""
+
+from __future__ import annotations
+
+import argparse
 import datetime
+import json
 import re
-from pathlib import Path
-from ultralytics import YOLO
-from PIL import Image
+import shutil
 import sys
 import unicodedata
+from pathlib import Path
+
+import numpy as np
+import pymupdf as fitz
+
+BASE_DIR = Path(__file__).resolve().parent
+YOLO_MODEL_PATH = BASE_DIR / "models" / "yolov11s-doclaynet.pt"
+EMBED_MODEL_DIR = BASE_DIR / "models" / "static-similarity-mrl-multilingual-v1"
+EMBED_MODEL_ID = "sentence-transformers/static-similarity-mrl-multilingual-v1"
+
+MAX_HEADING_LEVELS = 3
+TITLE_REGION_MAX_Y = 400  # PDF points from the top of page 1
+MIN_PARAGRAPH_CHARS = 40
+_BULLET_RE = re.compile(r"^\s*[•▪◦‣●*-]\s+")
 
 
-# --- Updated 1A Logic ---
-def _combine_text_blocks(text_blocks, min_y=0, max_y=400):
+# --------------------------------------------------------------------------- #
+# Model loading
+# --------------------------------------------------------------------------- #
+def is_lfs_pointer(path: Path) -> bool:
+    """True if `path` is a Git LFS pointer stub rather than the real file."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(64).startswith(b"version https://git-lfs")
+    except OSError:
+        return False
+
+
+def _usable_file(path: Path) -> bool:
+    return path.is_file() and not is_lfs_pointer(path)
+
+
+def embed_model_available(model_dir: Path = EMBED_MODEL_DIR) -> bool:
+    return all(_usable_file(model_dir / f) for f in ("model.safetensors", "modules.json"))
+
+
+def yolo_model_available(model_path: Path = YOLO_MODEL_PATH) -> bool:
+    return _usable_file(model_path)
+
+
+def ensure_models(download_missing: bool = False) -> None:
+    """Verify model weights; optionally download the embedding model.
+
+    Used at Docker build time so a clone without Git LFS fails loudly instead of
+    producing an image that breaks at runtime under --network none.
     """
-    Combines multi-line text blocks within a vertical range (y) into a single string.
-    Useful for extracting multi-line titles or headings.
-    """
-    lines = []
-    for block in text_blocks:
-        if block['type'] == 0: # Text block
-            for line in block['lines']:
-                for span in line['spans']:
-                    y0 = span['bbox'][1]
-                    if min_y <= y0 <= max_y:
-                        text = unicodedata.normalize('NFKC', span['text']).strip()
-                        if text:
-                            lines.append(text)
-    # Combine lines, preserving order
-    return ' '.join(lines)
-
-def _process_yolo_results_for_page(page, yolo_result, model_names, page_text_blocks=None):
-    """
-    Processes YOLO results for a single page to extract headings and title.
-    """
-    page_headings = []
-    page_title = ""
-    if page_text_blocks is None:
-        page_text_blocks = page.get_text("dict")["blocks"]
-
-    for box in yolo_result.boxes:
-        class_name = model_names[int(box.cls)]
-        x1, y1, x2, y2 = box.xyxy[0].tolist()
-        if class_name == 'Title':
-            page_title = unicodedata.normalize('NFKC', page.get_text(clip=(x1, y1, x2, y2)).strip())
-        elif class_name == 'Section-header':
-            spans = []
-            for block in page_text_blocks:
-                if block['type'] == 0: # Text block
-                    for line in block['lines']:
-                        for span in line['spans']:
-                            span_x0, span_y0, span_x1, span_y1 = span['bbox']
-                            if not (x2 < span_x0 or x1 > span_x1 or y2 < span_y0 or y1 > span_y1):
-                                spans.append(span)
-            if spans:
-                spans.sort(key=lambda s: (s['bbox'][1], s['bbox'][0]))
-                merged_text = ""
-                last_x1 = -1
-                for span in spans:
-                    if last_x1 != -1 and span['bbox'][0] > last_x1 + 1:
-                        merged_text += " "
-                    merged_text += span['text']
-                    last_x1 = span['bbox'][2]
-                detected_text = unicodedata.normalize('NFKC', merged_text.strip())
-                font_size = max(s['size'] for s in spans)
-                is_bold = any(s['flags'] & 16 for s in spans)
-                x0 = spans[0]['bbox'][0]
-                text_case = _get_text_case(detected_text)
-                page_headings.append({
-                    "level": "Section-header",
-                    "text": detected_text,
-                    "page": page.number + 1,
-                    "y1": y1,
-                    "font_size": font_size,
-                    "is_bold": is_bold,
-                    "x0": x0,
-                    "text_case": text_case
-                })
-    return page_headings, page_title
-
-# --- 1A Logic (Integrated) ---
-def load_yolo_model(model_path):
-    return YOLO(model_path)
-
-def _extract_page_text_and_image(page):
-    """
-    Extracts image and raw text blocks from a single page.
-    """
-    pix = page.get_pixmap()
-    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-    page_text_blocks = page.get_text("dict")["blocks"]
-    return img, page_text_blocks
-
-def _get_text_case(text):
-    if text.isupper():
-        return "upper"
-    elif text.istitle():
-        return "title"
-    else:
-        return "sentence"
-
-def process_pdf_1a(pdf_file_path, yolo_model):
-    doc = fitz.open(pdf_file_path)
-    all_headings = []
-    model_detected_title = ""
-    first_page_text_info = []
-
-    page_images = []
-    page_text_blocks_list = []
-
-    for page_num in range(len(doc)):
-        page = doc.load_page(page_num)
-        img, text_blocks = _extract_page_text_and_image(page)
-        page_images.append(img)
-        page_text_blocks_list.append(text_blocks)
-        
-        if page_num == 0:
-            for block in text_blocks:
-                if block['type'] == 0: # Text block
-                    for line in block['lines']:
-                        for span in line['spans']:
-                            first_page_text_info.append({
-                                "text": unicodedata.normalize('NFKC', span['text']).strip(),
-                                "bbox": span['bbox'],
-                                "font_size": span['size'],
-                                "is_bold": bool(span['flags'] & 16)
-                            })
-
-    yolo_results = yolo_model.predict(page_images, save=False, conf=0.5)
-
-    for page_num, page in enumerate(doc):
-        page_yolo_result = yolo_results[page_num]
-        page_headings, page_title = _process_yolo_results_for_page(
-            page, page_yolo_result, yolo_model.names, page_text_blocks=page_text_blocks_list[page_num]
+    if not yolo_model_available():
+        raise SystemExit(
+            f"YOLO weights missing or an un-pulled Git LFS pointer: {YOLO_MODEL_PATH}\n"
+            "Run `git lfs pull` before building."
         )
-        all_headings.extend(page_headings)
-        if page_title and not model_detected_title:
-            model_detected_title = page_title
+    if embed_model_available():
+        return
+    if not download_missing:
+        raise SystemExit(f"Embedding model missing or incomplete: {EMBED_MODEL_DIR}")
+    from sentence_transformers import SentenceTransformer
 
-    all_headings.sort(key=lambda x: (x['page'], x['y1']))
-
-    classified_headings = classify_headings(all_headings)
-    final_title = determine_title(classified_headings, model_detected_title, first_page_text_info)
-
-    # Clean up temporary attributes used for processing
-    for h in classified_headings:
-        for attr in ('y1', 'font_size', 'is_bold', 'x0', 'text_case'):
-            h.pop(attr, None)
-
-    return {"title": final_title, "outline": classified_headings}
+    print(f"Embedding model not found locally; downloading {EMBED_MODEL_ID} ...")
+    shutil.rmtree(EMBED_MODEL_DIR, ignore_errors=True)
+    SentenceTransformer(EMBED_MODEL_ID).save(str(EMBED_MODEL_DIR))
 
 
-def classify_headings(headings):
+def load_yolo_model(model_path: Path | str = YOLO_MODEL_PATH):
+    model_path = Path(model_path)
+    if not yolo_model_available(model_path):
+        raise FileNotFoundError(
+            f"YOLO weights not found (or Git LFS pointer): {model_path}. Run `git lfs pull`."
+        )
+    from ultralytics import YOLO
+
+    return YOLO(str(model_path))
+
+
+def load_embedding_model(model_dir: Path = EMBED_MODEL_DIR):
+    from sentence_transformers import SentenceTransformer
+
+    if embed_model_available(model_dir):
+        return SentenceTransformer(str(model_dir))
+    print(f"Local embedding model unavailable; loading {EMBED_MODEL_ID} from the hub.")
+    return SentenceTransformer(EMBED_MODEL_ID)
+
+
+def load_models():
+    return load_yolo_model(), load_embedding_model()
+
+
+# --------------------------------------------------------------------------- #
+# 1A: layout analysis -> title + outline
+# --------------------------------------------------------------------------- #
+def _normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _text_spans(text_blocks):
+    for block in text_blocks:
+        if block.get("type") == 0:
+            for line in block["lines"]:
+                yield from line["spans"]
+
+
+def _render_page(page):
+    """Render at 72 dpi so pixel coordinates equal PDF points (YOLO boxes map 1:1)."""
+    from PIL import Image
+
+    pix = page.get_pixmap()
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+def _headings_from_detections(page, detections, text_blocks):
+    """Turn (class_name, box) detections into heading dicts plus an optional page title."""
+    headings, page_title = [], ""
+    for class_name, (x1, y1, x2, y2) in detections:
+        if class_name == "Title" and not page_title:
+            page_title = _normalize(page.get_text(clip=(x1, y1, x2, y2)))
+        elif class_name == "Section-header":
+            spans = [
+                s for s in _text_spans(text_blocks)
+                if not (x2 < s["bbox"][0] or x1 > s["bbox"][2] or y2 < s["bbox"][1] or y1 > s["bbox"][3])
+            ]
+            if not spans:
+                continue
+            spans.sort(key=lambda s: (s["bbox"][1], s["bbox"][0]))
+            text = _normalize(" ".join(s["text"] for s in spans))
+            if not text:
+                continue
+            headings.append({
+                "level": "Section-header",
+                "text": text,
+                "page": page.number + 1,
+                "y0": min(s["bbox"][1] for s in spans),
+                "font_size": max(s["size"] for s in spans),
+                "is_bold": any(s["flags"] & 16 for s in spans),
+            })
+    return headings, page_title
+
+
+def _dedupe_headings(headings):
+    """Drop overlapping YOLO detections of the same heading."""
+    seen, out = set(), []
+    for h in headings:
+        key = (h["page"], h["text"].lower())
+        if key not in seen:
+            seen.add(key)
+            out.append(h)
+    return out
+
+
+def classify_headings(headings, max_levels: int = MAX_HEADING_LEVELS):
+    """Assign H1..Hn by font size (rounded to 0.5pt) then boldness.
+
+    Styles are grouped coarsely so near-identical headings share a level, and
+    levels are capped at `max_levels` (everything smaller becomes the last level).
     """
-    Dynamically assigns heading levels (H1, H2, H3, ...) based on sorted unique stylistic properties.
-    Supports more than three heading levels for longer documents.
-    """
-    section_header_candidates = [h for h in headings if h['level'] == 'Section-header']
-    if not section_header_candidates:
-        return headings
-    style_groups = {}
-    for h in section_header_candidates:
-        style_key = (h['font_size'], h['is_bold'], h['x0'], h['text_case'])
-        if style_key not in style_groups:
-            style_groups[style_key] = []
-        style_groups[style_key].append(h)
-    case_priority = {"upper": 3, "title": 2, "sentence": 1}
-    sorted_unique_styles = sorted(
-        style_groups.keys(),
-        key=lambda x: (-x[0], -x[1], x[2], -case_priority.get(x[3], 0))
-    )
-    # Dynamically assign heading levels: H1, H2, H3, ...
-    level_map = {}
-    for i, style_key in enumerate(sorted_unique_styles):
-        level_map[style_key] = f"H{i+1}"
-    for h in section_header_candidates:
-        style_key = (h['font_size'], h['is_bold'], h['x0'], h['text_case'])
-        h['level'] = level_map.get(style_key, f"H{len(sorted_unique_styles)}")
+    def style(h):
+        return (round(h["font_size"] * 2) / 2, bool(h["is_bold"]))
+
+    candidates = [h for h in headings if h["level"] == "Section-header"]
+    styles = sorted({style(h) for h in candidates}, key=lambda s: (-s[0], not s[1]))
+    level_of = {s: f"H{min(i + 1, max_levels)}" for i, s in enumerate(styles)}
+    for h in candidates:
+        h["level"] = level_of[style(h)]
     return headings
 
 
-def determine_title(headings, model_detected_title, first_page_text_info):
-    """
-    Determines the document title using model detection and a robust fallback mechanism
-    that analyzes text blocks from the first page. More robust heuristics for longer, lower, and larger titles.
-    """
-    # 1. Prioritize model_detected_title if it's clean and reasonable
-    if model_detected_title and model_detected_title.strip():
-        # Allow longer titles, relax word count, and allow some newlines if not excessive
-        word_count = len(model_detected_title.split())
-        if word_count >= 2 and word_count <= 30 and model_detected_title.count("\n") < 3:
-            return model_detected_title.replace("\n", " ").strip()
-    # 2. Fallback to heuristic-based title extraction from first page text info
-    if first_page_text_info:
-        potential_titles = []
-        for text_info in first_page_text_info:
-            word_count = len(text_info['text'].split())
-            is_title_candidate = (
-                (text_info['is_bold'] and text_info['font_size'] > 12) or
-                (text_info['font_size'] >= 22)
-            ) and text_info['bbox'][1] < 400 and 2 <= word_count <= 35
-            if is_title_candidate:
-                potential_titles.append(text_info)
-        if potential_titles:
-            # Sort by font size (desc), boldness (desc), y-position (asc)
-            potential_titles.sort(key=lambda x: (x['font_size'], x['is_bold'], -x['bbox'][1]), reverse=True)
-            # Combine all candidate title blocks within y-threshold
-            # Use _combine_text_blocks to merge multi-line title
-            # Use the y-threshold of 0-400 for title region
-            combined_title = _combine_text_blocks([
-                {
-                    'type': 0,
-                    'lines': [
-                        {'spans': [
-                            {'text': t['text'], 'bbox': t['bbox']}
-                        ]}
-                    ]
-                } for t in potential_titles
-            ], min_y=0, max_y=400)
-            if combined_title:
-                return combined_title
-    # 3. Fallback to the first H1 heading or the first heading in the document
+def determine_title(headings, model_detected_title, first_page_spans):
+    """Pick a document title: model detection, else largest text near the top of page 1."""
+    if model_detected_title and 2 <= len(model_detected_title.split()) <= 30:
+        return model_detected_title
+
+    candidates = [
+        s for s in first_page_spans
+        if s["text"] and s["bbox"][1] < TITLE_REGION_MAX_Y
+        and ((s["is_bold"] and s["font_size"] > 12) or s["font_size"] >= 22)
+    ]
+    if candidates:
+        biggest = max(s["font_size"] for s in candidates)
+        # Lines of a multi-line title share (roughly) the largest size; keep reading order.
+        title_spans = sorted(
+            (s for s in candidates if s["font_size"] >= biggest - 1),
+            key=lambda s: (round(s["bbox"][1]), s["bbox"][0]),
+        )
+        title = _normalize(" ".join(s["text"] for s in title_spans))
+        if title:
+            return title
+
     if headings:
-        def _heading_rank(h):
-            m = re.search(r'\d+', str(h.get('level', '')))
-            level_num = int(m.group()) if m else 999
-            return (level_num, h.get('y1', 0))
+        def rank(h):
+            return (h["page"], int(h["level"][1:]) if h["level"][1:].isdigit() else 99, h["y0"])
+        return min(headings, key=rank)["text"]
 
-        first_page_headings = [h for h in headings if h.get('page') == 1]
-        if first_page_headings:
-            first_page_headings.sort(key=_heading_rank)
-            return first_page_headings[0]['text']
-        headings_sorted = sorted(headings, key=lambda x: (x.get('page', 1), _heading_rank(x)))
-        return headings_sorted[0]['text']
-    # 4. Last resort: return the first non-empty text block from the first page
-    if first_page_text_info:
-        for text_info in first_page_text_info:
-            if text_info['text'].strip():
-                return text_info['text'].strip()
-    return ""
+    return next((s["text"] for s in first_page_spans if s["text"]), "")
 
-# --- 1B Logic ---
+
+def process_pdf_1a(pdf_path, yolo_model, conf: float = 0.5):
+    """Return {"title": str, "outline": [{level, text, page, y0}]} for one PDF."""
+    with fitz.open(pdf_path) as doc:
+        images, blocks_per_page = [], []
+        for page in doc:
+            images.append(_render_page(page))
+            blocks_per_page.append(page.get_text("dict")["blocks"])
+
+        first_page_spans = [
+            {
+                "text": _normalize(s["text"]),
+                "bbox": s["bbox"],
+                "font_size": s["size"],
+                "is_bold": bool(s["flags"] & 16),
+            }
+            for s in _text_spans(blocks_per_page[0] if blocks_per_page else [])
+        ]
+
+        results = yolo_model.predict(images, save=False, conf=conf, verbose=False) if images else []
+
+        headings, model_title = [], ""
+        for page, result, text_blocks in zip(doc, results, blocks_per_page, strict=True):
+            detections = [
+                (yolo_model.names[int(box.cls)], box.xyxy[0].tolist()) for box in result.boxes
+            ]
+            page_headings, page_title = _headings_from_detections(page, detections, text_blocks)
+            headings.extend(page_headings)
+            model_title = model_title or page_title
+
+    headings.sort(key=lambda h: (h["page"], h["y0"]))
+    headings = classify_headings(_dedupe_headings(headings))
+    title = determine_title(headings, model_title, first_page_spans)
+    outline = [{k: h[k] for k in ("level", "text", "page", "y0")} for h in headings]
+    return {"title": title, "outline": outline}
+
+
+def heuristic_outline(doc, max_heading_chars: int = 120):
+    """Font-based heading detection, used when the YOLO model is unavailable.
+
+    A line counts as a heading if it is short and either bold or at least 2pt
+    larger than the dominant body font size.
+    """
+    from collections import Counter
+
+    lines = []
+    for page in doc:
+        for line_spans in (ln["spans"] for b in page.get_text("dict")["blocks"] if b.get("type") == 0 for ln in b["lines"]):
+            text = _normalize("".join(s["text"] for s in line_spans))
+            if text:
+                lines.append((page, line_spans, text))
+
+    sizes = Counter()
+    for _page, spans, _text in lines:
+        for s in spans:
+            sizes[round(s["size"])] += len(s["text"])
+    body_size = sizes.most_common(1)[0][0] if sizes else 0
+
+    headings, first_page_spans = [], []
+    for page, spans, text in lines:
+        size = max(s["size"] for s in spans)
+        bold = all(s["flags"] & 16 for s in spans if s["text"].strip())
+        if page.number == 0:
+            first_page_spans.append({"text": text, "bbox": spans[0]["bbox"], "font_size": size, "is_bold": bold})
+        if len(text) <= max_heading_chars and (bold or size >= body_size + 2):
+            headings.append({
+                "level": "Section-header", "text": text, "page": page.number + 1,
+                "y0": min(s["bbox"][1] for s in spans), "font_size": size, "is_bold": bold,
+            })
+
+    title = determine_title([], "", first_page_spans)
+    # The title line is not a section heading.
+    headings = [h for h in headings if not (h["page"] == 1 and h["text"] in title)]
+    headings = classify_headings(_dedupe_headings(headings))
+    outline = [{k: h[k] for k in ("level", "text", "page", "y0")} for h in headings]
+    return {"title": title, "outline": outline}
+
+
+# --------------------------------------------------------------------------- #
+# 1B: sectioning, ranking, refinement
+# --------------------------------------------------------------------------- #
+def _doc_lines(doc):
+    """All text lines in reading order as (page_1based, y0, block_key, text).
+
+    Boundaries are decided per line (a heading can sit mid-block), while
+    `block_key` lets consecutive lines be regrouped into paragraphs.
+    """
+    lines = []
+    for page in doc:
+        blocks = page.get_text("dict", sort=True)["blocks"]
+        for b_idx, block in enumerate(blocks):
+            if block.get("type") != 0:
+                continue
+            for line in block["lines"]:
+                text = _normalize("".join(s["text"] for s in line["spans"]))
+                if text:
+                    lines.append((page.number + 1, line["bbox"][1], (page.number, b_idx), text))
+    return lines
+
+
+def _group_paragraphs(lines):
+    """Join consecutive lines from the same block into paragraphs."""
+    paragraphs, current, current_key = [], [], None
+    for _page, _y, key, text in lines:
+        if key != current_key and current:
+            paragraphs.append(" ".join(current))
+            current = []
+        current.append(text)
+        current_key = key
+    if current:
+        paragraphs.append(" ".join(current))
+    return paragraphs
+
+
+def build_sections(doc, outline, doc_name: str, doc_title: str = ""):
+    """Split a document into sections bounded by consecutive headings.
+
+    Each section holds the paragraphs from its heading up to the next heading,
+    so sections can span pages and several sections can share a page. Text
+    before the first heading becomes a section named after the document.
+    Without an outline, each page becomes a section.
+    """
+    lines = _doc_lines(doc)
+    if not lines:
+        return []
+
+    def section(title, page, paras):
+        return {
+            "doc_name": doc_name,
+            "page": page,
+            "section_title": title,
+            "section_text": "\n".join(paras),
+            "paragraphs": paras,
+        }
+
+    if not outline:
+        by_page: dict[int, list] = {}
+        for ln in lines:
+            by_page.setdefault(ln[0], []).append(ln)
+        sections = []
+        for page, page_lines in by_page.items():
+            first = page_lines[0][3]
+            title = first if len(first) <= 80 else f"Page {page}"
+            sections.append(section(title, page, _group_paragraphs(page_lines)))
+        return sections
+
+    tolerance = 2.0  # points: absorbs rounding between heading spans and line boxes
+    headings = sorted(outline, key=lambda h: (h["page"], h["y0"]))
+    starts = [(h["page"], h["y0"] - tolerance) for h in headings]
+
+    sections = []
+    preamble = [ln for ln in lines if (ln[0], ln[1]) < starts[0]]
+    # Skip a preamble that is nothing but the document title.
+    if preamble and " ".join(ln[3] for ln in preamble).lower() != doc_title.lower():
+        sections.append(section(doc_title or Path(doc_name).stem, preamble[0][0], _group_paragraphs(preamble)))
+
+    for i, h in enumerate(headings):
+        end = starts[i + 1] if i + 1 < len(headings) else (float("inf"), 0.0)
+        body = [ln for ln in lines if starts[i] <= (ln[0], ln[1]) < end]
+        # Drop the heading's own line(s) (a heading may wrap onto several lines).
+        heading_key = h["text"].lower()
+        while body and body[0][3].lower() in heading_key:
+            body.pop(0)
+        if body:
+            sections.append(section(h["text"], h["page"], _group_paragraphs(body)))
+    return sections
+
+
 def create_corpus_from_pdfs(pdf_paths, outline_data_map):
     corpus = []
     for pdf_path in pdf_paths:
-        pdf_name = os.path.basename(pdf_path)
+        pdf_name = Path(pdf_path).name
         outline_data = outline_data_map.get(pdf_name)
-
-        if not outline_data:
-            print(f"Warning: No outline data for {pdf_name}. Skipping.")
+        if outline_data is None:
+            print(f"Warning: no outline data for {pdf_name}; skipping.")
             continue
-
-        doc = fitz.open(pdf_path)
-        outline = sorted(outline_data.get('outline', []), key=lambda x: x.get('page', 1))
-
-        if outline:
-            for heading in outline:
-                page_1based = heading.get('page', 1)
-                page_idx = page_1based - 1
-                if 0 <= page_idx < doc.page_count:
-                    section_text = doc.load_page(page_idx).get_text()
-                    corpus.append({
-                        'doc_name': pdf_name,
-                        'page': page_1based,
-                        'section_title': heading.get('text', ''),
-                        'section_text': section_text.strip()
-                    })
-        else:
-            for page_idx in range(doc.page_count):
-                section_text = doc.load_page(page_idx).get_text().strip()
-                if section_text:
-                    corpus.append({
-                        'doc_name': pdf_name,
-                        'page': page_idx + 1,
-                        'section_title': f"Page {page_idx + 1}",
-                        'section_text': section_text
-                    })
+        with fitz.open(pdf_path) as doc:
+            corpus.extend(
+                build_sections(doc, outline_data.get("outline", []), pdf_name, outline_data.get("title", ""))
+            )
     return corpus
 
+
+def _encode(model, texts):
+    emb = np.asarray(model.encode(texts, convert_to_numpy=True), dtype=np.float32)
+    if emb.ndim == 1:
+        emb = emb[None, :]
+    norms = np.linalg.norm(emb, axis=1, keepdims=True)
+    return emb / np.where(norms == 0, 1, norms)
+
+
+def build_query(persona: str, job: str) -> str:
+    return f"Persona: {persona}. Job: {job}"
+
+
 def encode_query_and_corpus(persona, job, corpus, model):
-    query_text = f"Persona: {persona}. Job: {job}"
-    print(f"Encoding query: {query_text}")
-    query_embedding = model.encode(query_text, convert_to_tensor=True)
-
-    corpus_texts = [chunk['section_text'] for chunk in corpus]
-    print(f"Encoding {len(corpus_texts)} corpus sections...")
-    corpus_embeddings = model.encode(corpus_texts, convert_to_tensor=True, show_progress_bar=True)
-
+    query_embedding = _encode(model, [build_query(persona, job)])[0]
+    texts = [f"{c['section_title']}\n{c['section_text']}" for c in corpus]
+    corpus_embeddings = _encode(model, texts) if texts else np.zeros((0, query_embedding.shape[0]))
     return query_embedding, corpus_embeddings
 
-def retrieve_and_rank_sections(query_embedding, corpus_embeddings, corpus, model, top_k=10):
-    if not corpus or corpus_embeddings is None or len(corpus_embeddings) == 0:
+
+def clean_excerpt(text: str) -> str:
+    return _BULLET_RE.sub("", text).strip()
+
+
+def retrieve_and_rank_sections(query_embedding, corpus_embeddings, corpus, model, top_k=10, refine_k=5):
+    """Rank sections by cosine similarity and pick the best paragraph of the top `refine_k`."""
+    if not corpus or len(corpus_embeddings) == 0:
         return [], []
 
-    k = min(top_k, len(corpus))
-    hits = util.semantic_search(query_embedding, corpus_embeddings, top_k=k)
-    if not hits or not hits[0]:
-        return [], []
-    hits = hits[0]  # Get results for the first (and only) query
+    scores = corpus_embeddings @ query_embedding
+    order = np.argsort(-scores, kind="stable")[: min(top_k, len(corpus))]
 
-    extracted_sections = []
-    subsection_analysis = []
-
-    print(f"Found {len(hits)} relevant sections.")
-
-    for rank, hit in enumerate(hits):
-        corpus_id = hit['corpus_id']
-        original_section = corpus[corpus_id]
-
+    extracted_sections, subsection_analysis = [], []
+    for rank, idx in enumerate(order, start=1):
+        sec = corpus[int(idx)]
         extracted_sections.append({
-            "document": original_section['doc_name'],
-            "page_number": original_section['page'],
-            "section_title": original_section['section_title'],
-            "importance_rank": rank + 1
+            "document": sec["doc_name"],
+            "page_number": sec["page"],
+            "section_title": sec["section_title"],
+            "importance_rank": rank,
         })
-
-        if rank < 5:
-            full_section_text = original_section['section_text']
-            paragraphs = re.split(r'\n\s*\n', full_section_text) 
-            paragraphs = [p.strip() for p in paragraphs if p.strip()]
-
-            refined_text = ""
-            if paragraphs:
-                # Limit paragraphs for refinement to the first 5 for optimization
-                paragraphs_to_consider = paragraphs[:5]
-                paragraph_embeddings = model.encode(paragraphs_to_consider, convert_to_tensor=True)
-                paragraph_hits = util.semantic_search(query_embedding, paragraph_embeddings, top_k=1)
-                if paragraph_hits and paragraph_hits[0]:
-                    best_paragraph_id = paragraph_hits[0][0]['corpus_id']
-                    refined_text = paragraphs_to_consider[best_paragraph_id]
-                    # Remove common bullet point characters and leading whitespace
-                    refined_text = re.sub(r'^[\s\t]*[*•-][\s\t]*', '', refined_text, flags=re.MULTILINE)
-
-            subsection_analysis.append({
-                "document": original_section['doc_name'],
-                "page_number": original_section['page'],
-                "refined_text": refined_text
-            })
-
+        if rank > refine_k:
+            continue
+        paras = [p for p in sec["paragraphs"] if len(p) >= MIN_PARAGRAPH_CHARS] or sec["paragraphs"]
+        para_scores = _encode(model, paras) @ query_embedding
+        subsection_analysis.append({
+            "document": sec["doc_name"],
+            "page_number": sec["page"],
+            "refined_text": clean_excerpt(paras[int(np.argmax(para_scores))]),
+        })
     return extracted_sections, subsection_analysis
 
-def generate_final_output(pdf_names, persona, job, extracted_sections, subsection_analysis, output_path):
-    final_output = {
+
+def run_pipeline(pdf_paths, persona, job, yolo_model, embed_model, top_k=10, refine_k=5):
+    """End-to-end: PDFs + persona/job -> challenge output dict."""
+    pdf_paths = [Path(p) for p in pdf_paths]
+    outlines = {p.name: process_pdf_1a(p, yolo_model) for p in pdf_paths}
+    corpus = create_corpus_from_pdfs(pdf_paths, outlines)
+    q_emb, c_emb = encode_query_and_corpus(persona, job, corpus, embed_model)
+    sections, subsections = retrieve_and_rank_sections(q_emb, c_emb, corpus, embed_model, top_k, refine_k)
+    return {
         "metadata": {
-            "input_documents": pdf_names,
+            "input_documents": [p.name for p in pdf_paths],
             "persona": persona,
             "job_to_be_done": job,
-            "processing_timestamp": datetime.datetime.now().isoformat()
+            "processing_timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
         },
-        "extracted_sections": extracted_sections,
-        "subsection_analysis": subsection_analysis
+        "extracted_sections": sections,
+        "subsection_analysis": subsections,
     }
 
-    with open(output_path, 'w', encoding='utf-8') as f:
-        json.dump(final_output, f, indent=4, ensure_ascii=False)
 
-    print(f"Successfully generated output at {output_path}")
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("input_json", type=Path, help="Challenge input JSON (persona, job, documents)")
+    parser.add_argument("output_dir", type=Path, help="Directory for the output JSON")
+    parser.add_argument("--pdf-dir", type=Path, help="PDF folder (default: <input_json dir>/PDFs)")
+    parser.add_argument("--top-k", type=int, default=10)
+    args = parser.parse_args(argv)
+
+    data = json.loads(args.input_json.read_text(encoding="utf-8"))
+    persona = data["persona"]["role"]
+    job = data["job_to_be_done"]["task"]
+    pdf_dir = args.pdf_dir or args.input_json.parent / "PDFs"
+
+    pdf_paths = []
+    for doc_info in data["documents"]:
+        path = pdf_dir / doc_info["filename"]
+        if path.is_file():
+            pdf_paths.append(path)
+        else:
+            print(f"Warning: document not found: {path}")
+    if not pdf_paths:
+        print("Error: no input PDFs found.", file=sys.stderr)
+        return 1
+
+    yolo_model, embed_model = load_models()
+    result = run_pipeline(pdf_paths, persona, job, yolo_model, embed_model, top_k=args.top_k)
+
+    info = data.get("challenge_info", {})
+    name = "_".join(filter(None, [info.get("challenge_id"), info.get("test_case_name")])) or "challenge1b"
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = args.output_dir / f"{name}_output.json"
+    out_path.write_text(json.dumps(result, indent=4, ensure_ascii=False), encoding="utf-8")
+    print(f"Wrote {out_path}")
+    return 0
+
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print("Usage: python process_pdfs_1b.py <input_json_path> <output_dir>")
-        sys.exit(1)
-
-    input_json_path = Path(sys.argv[1])
-    output_dir = Path(sys.argv[2])
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    with open(input_json_path, 'r', encoding='utf-8') as f:
-        input_data = json.load(f)
-
-    challenge_id = input_data["challenge_info"]["challenge_id"]
-    test_case_name = input_data["challenge_info"]["test_case_name"]
-    persona_role = input_data["persona"]["role"]
-    job_task = input_data["job_to_be_done"]["task"]
-    
-    # Assuming PDFs are in the same directory as the input JSON for now, or a specified 'documents' path
-    # For now, let's assume the PDFs are in a 'documents' subdirectory relative to the input JSON's directory
-    pdf_base_dir = input_json_path.parent / "PDFs" 
-
-    pdf_files_info = input_data["documents"]
-    pdf_files = []
-    pdf_names = []
-    for doc_info in pdf_files_info:
-        filename = doc_info["filename"]
-        pdf_path = pdf_base_dir / filename
-        if pdf_path.is_file():
-            pdf_files.append(pdf_path)
-            pdf_names.append(filename)
-        else:
-            print(f"Warning: Document not found: {pdf_path}. Skipping.")
-
-    if not pdf_files:
-        print("No valid PDF documents found to process. Exiting.")
-        sys.exit(0)
-
-    BASE_DIR = Path(__file__).resolve().parent
-
-    # Load YOLO model for 1A processing
-    yolo_model_path = BASE_DIR / 'models' / 'yolov11s-doclaynet.pt'
-    if not yolo_model_path.is_file():
-        yolo_model_path = Path('yolov11s-doclaynet.pt')
-    yolo_model = load_yolo_model(str(yolo_model_path))
-
-    # Perform 1A processing for all PDFs and store outlines in memory
-    outline_data_map = {}
-    for pdf_file in pdf_files:
-        print(f"Processing 1A for {pdf_file.name}...")
-        outline_data = process_pdf_1a(pdf_file, yolo_model)
-        outline_data_map[pdf_file.name] = outline_data
-
-    # 1. Ingestion and Content Preparation (using in-memory outline_data_map)
-    corpus = create_corpus_from_pdfs(pdf_files, outline_data_map)
-
-    # 2. Semantic Encoding and Model Selection
-    model_dir = BASE_DIR / 'models' / 'static-similarity-mrl-multilingual-v1'
-    if model_dir.is_dir() and any(model_dir.iterdir()):
-        model = SentenceTransformer(str(model_dir))
-    else:
-        model = SentenceTransformer('sentence-transformers/static-similarity-mrl-multilingual-v1')
-    query_embedding, corpus_embeddings = encode_query_and_corpus(persona_role, job_task, corpus, model)
-
-    # 3. Retrieval, Ranking, and Sub-Section Analysis
-    extracted_sections, subsection_analysis = retrieve_and_rank_sections(query_embedding, corpus_embeddings, corpus, model)
-
-    # 4. Final Output Generation
-    output_file_name = f"{challenge_id}_{test_case_name}_output.json"
-    output_file_path = output_dir / output_file_name
-    generate_final_output(pdf_names, persona_role, job_task, extracted_sections, subsection_analysis, output_file_path)
+    sys.exit(main())
