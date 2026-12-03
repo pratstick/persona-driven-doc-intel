@@ -8,6 +8,13 @@ Given a set of PDFs, a **persona** ("Financial Risk Analyst") and a **job-to-be-
 
 Built for **Adobe India Hackathon, Challenge 1B**. It runs fully offline on CPU inside Docker (`--network none`) and also ships a small web UI for interactive use.
 
+**Highlights**
+
+- Two-stage pipeline: a YOLOv11 vision model finds headings, then semantic embeddings rank the sections and paragraphs under them.
+- Runs offline on CPU in Docker. The ML libraries load lazily, so the logic is tested in CI without torch or model weights.
+- Sections follow the document's headings, not its pages, so they can cross page breaks and several can share a page.
+- The web UI uses the full pipeline when the models are present and a BM25 engine when they are not, and labels which one produced each result.
+
 | Ranked sections | JSON output |
 | :---: | :---: |
 | ![Ranked sections view](docs/screenshots/ranked_sections.png) | ![JSON output view](docs/screenshots/json_payload.png) |
@@ -86,6 +93,8 @@ pip install -r requirements.txt   # full pipeline (torch, YOLO, embeddings)
 pip install flask pymupdf numpy
 python app.py                     # http://localhost:5000
 ```
+
+Set `PORT` to change the port, and `HOST=0.0.0.0` to serve it from inside a container.
 
 Upload PDFs, or press **Run** with no upload to try the bundled sample report. Pick a persona preset or type your own, then view the ranked sections or copy/download the JSON.
 
@@ -167,6 +176,7 @@ The tests use synthetic PDFs and a deterministic keyword embedder in place of th
 ## Limitations and next steps
 
 - Scanned PDFs without a text layer produce no sections; an OCR pass (e.g. Tesseract via PyMuPDF) would fix that.
+- Sections are bounded by position on the page (top to bottom), so in two-column layouts text from the other column can fall into the wrong section. Assigning lines to columns before sectioning would fix that.
 - Heading levels come from style ranking within one document, so a document whose largest heading is an H2 will label it H1.
 - A query is a single embedding of persona + job; expanding the job into several sub-queries, or adding a cross-encoder re-ranker, would likely improve recall on multi-part tasks.
 - There is no labelled evaluation set yet; adding the hackathon's sample collections with expected rankings would allow precision@k tracking.

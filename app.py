@@ -152,8 +152,8 @@ def process_with_fallback(pdf_paths, persona, job, top_k=10, refine_k=5):
 def run_full_pipeline(pdf_paths, persona, job):
     from process_pdfs_1b import run_pipeline
 
-    yolo_model, embed_model = get_models()
-    with _pipeline_lock:  # models are not guaranteed thread-safe
+    with _pipeline_lock:  # one model load; models are not guaranteed thread-safe
+        yolo_model, embed_model = get_models()
         result = run_pipeline(pdf_paths, persona, job, yolo_model, embed_model)
     result["metadata"]["engine"] = "YOLOv11 DocLayNet + MRL embeddings"
     return result
@@ -514,8 +514,12 @@ def analyze():
     if not persona or not job:
         return jsonify({"error": "Persona and job are required."}), 400
 
+    uploads = [f for f in request.files.getlist("pdfs") if f.filename]
     with tempfile.TemporaryDirectory(prefix="docintel_") as tmp:
-        pdf_paths = _save_uploads(request.files.getlist("pdfs"), Path(tmp)) or [SAMPLE_PDF]
+        pdf_paths = _save_uploads(uploads, Path(tmp))
+        if uploads and not pdf_paths:
+            return jsonify({"error": "Only .pdf files are supported."}), 400
+        pdf_paths = pdf_paths or [SAMPLE_PDF]
         try:
             if HAS_ML_PIPELINE:
                 try:
@@ -538,6 +542,7 @@ def too_large(_e):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
+    host = os.environ.get("HOST", "127.0.0.1")  # set HOST=0.0.0.0 inside a container
     print(f"Engine: {'full ML pipeline' if HAS_ML_PIPELINE else 'BM25 fallback'}")
     print(f"Starting DocIntel Web UI on http://localhost:{port}")
-    app.run(host="127.0.0.1", port=port, debug=False)
+    app.run(host=host, port=port, debug=False)

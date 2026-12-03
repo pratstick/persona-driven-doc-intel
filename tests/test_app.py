@@ -52,3 +52,12 @@ def test_fallback_excerpt_is_a_paragraph_not_a_heading(client):
     top = data["extracted_sections"][0]
     assert top["section_title"] == "3. Credit Facility and Debt Maturities"
     assert len(data["subsection_analysis"][0]["refined_text"]) > 40
+
+
+def test_non_pdf_upload_is_rejected_not_silently_replaced_by_sample(client):
+    resp = client.post(
+        "/api/analyze",
+        data={"persona": "Analyst", "job": "debt", "pdfs": (io.BytesIO(b"hello"), "notes.txt")},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 400

@@ -288,8 +288,11 @@ def heuristic_outline(doc, max_heading_chars: int = 120):
             })
 
     title = determine_title([], "", first_page_spans)
-    # The title line is not a section heading.
-    headings = [h for h in headings if not (h["page"] == 1 and h["text"] in title)]
+    # The title line(s) at the top of page 1 are not section headings.
+    headings = [
+        h for h in headings
+        if not (h["page"] == 1 and h["y0"] < TITLE_REGION_MAX_Y and h["text"] in title)
+    ]
     headings = classify_headings(_dedupe_headings(headings))
     outline = [{k: h[k] for k in ("level", "text", "page", "y0")} for h in headings]
     return {"title": title, "outline": outline}
@@ -329,6 +332,24 @@ def _group_paragraphs(lines):
     if current:
         paragraphs.append(" ".join(current))
     return paragraphs
+
+
+def _strip_heading_lines(body, heading: str):
+    """Drop the leading line(s) that spell out `heading` (it may wrap onto several lines).
+
+    Lines are only consumed while together they form a prefix of the heading, so a
+    body line that merely appears somewhere inside the heading text is kept.
+    """
+    target = _normalize(heading).lower()
+    consumed = ""
+    for i, line in enumerate(body):
+        candidate = f"{consumed} {line[3].lower()}".strip()
+        if not target.startswith(candidate):
+            return body[i:] if consumed else body
+        consumed = candidate
+        if consumed == target:
+            return body[i + 1:]
+    return body if not consumed else []
 
 
 def build_sections(doc, outline, doc_name: str, doc_title: str = ""):
@@ -376,10 +397,7 @@ def build_sections(doc, outline, doc_name: str, doc_title: str = ""):
     for i, h in enumerate(headings):
         end = starts[i + 1] if i + 1 < len(headings) else (float("inf"), 0.0)
         body = [ln for ln in lines if starts[i] <= (ln[0], ln[1]) < end]
-        # Drop the heading's own line(s) (a heading may wrap onto several lines).
-        heading_key = h["text"].lower()
-        while body and body[0][3].lower() in heading_key:
-            body.pop(0)
+        body = _strip_heading_lines(body, h["text"])
         if body:
             sections.append(section(h["text"], h["page"], _group_paragraphs(body)))
     return sections

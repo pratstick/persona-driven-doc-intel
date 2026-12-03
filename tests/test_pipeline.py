@@ -132,3 +132,12 @@ def test_heuristic_outline_on_sample_report():
         "1. Executive Summary", "2. Liquidity Position", "3. Credit Facility and Debt Maturities",
     ]
     assert len(sections) == 6
+
+
+def test_heading_strip_keeps_body_lines_that_only_occur_inside_the_heading():
+    body = [(1, 10, (0, 0), "Results"), (1, 20, (0, 0), "2024"), (1, 30, (0, 1), "2024")]
+    # heading wraps onto two lines -> both dropped, the real "2024" body line kept
+    assert [ln[3] for ln in pipe._strip_heading_lines(body, "Results 2024")] == ["2024"]
+    # "2024" is inside the heading text but not a prefix of it -> kept
+    body = [(1, 10, (0, 0), "2024"), (1, 20, (0, 1), "Revenue rose.")]
+    assert [ln[3] for ln in pipe._strip_heading_lines(body, "Results 2024")] == ["2024", "Revenue rose."]

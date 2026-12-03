@@ -14,13 +14,14 @@ The core of this solution is a modular "Retrieve & Rank" pipeline, designed to s
 
 4.  **Corpus & Query Encoding**: A pre-trained Sentence Transformer model (`static-similarity-mrl-multilingual-v1`) is used to convert both the formulated query and every document chunk in the corpus into high-dimensional vector embeddings. This model is specifically chosen for its efficiency on CPU, small size, and suitability for asymmetric search tasks.
 
-5.  **Retrieval & Ranking**: With the query and corpus represented as vectors in the same semantic space, a vector similarity search is performed using `sentence_transformers.util.semantic_search`. This function efficiently calculates the similarity between the query vector and all corpus vectors, retrieving the top-k most similar chunks and ranking them by their relevance score.
+5.  **Retrieval & Ranking**: With the query and corpus represented as vectors in the same semantic space, the embeddings are L2-normalised and every section is scored by cosine similarity (a single NumPy matrix-vector product). The top-k sections are kept in order of score.
 
-6.  **Output Generation**: The final stage assembles the processed information into the precise JSON structure required by the challenge specification. This includes `metadata`, `extracted_sections`, and `subsection_analysis` (document, page number, and the most relevant paragraph from the section).
+6.  **Output Generation**: The final stage assembles the processed information into the precise JSON structure required by the challenge specification. This includes `metadata`, `extracted_sections`, and `subsection_analysis` (document, page number, and the most relevant paragraph from the section). The paragraph is chosen by scoring each paragraph of a top-ranked section against the same query embedding.
 
 ## Models and Libraries Used
 *   **PyMuPDF (fitz)**: For efficient and accurate text extraction from PDF documents.
 *   **sentence-transformers**: The primary library for generating semantic embeddings. The specific model used is `static-similarity-mrl-multilingual-v1`.
 *   **torch**: The underlying deep learning framework for `sentence-transformers`.
 *   **ultralytics**: Used for object detection within PDFs to identify titles and section headers.
-*   **Pillow**: Used for image processing.
+*   **NumPy**: Normalisation and cosine-similarity ranking.
+*   **Pillow**: Converts rendered PDF pages into images for the layout model.
