@@ -1,160 +1,184 @@
-# Persona-Driven Document Intelligence (Challenge 1B)
+# Persona-Driven Document Intelligence
 
-An intelligent document analysis and extraction system that prioritizes, semantically ranks, and extracts relevant document sections across collections of multi-page PDFs tailored to a specific **Persona** and **Job-to-be-Done**.
+[![CI](https://github.com/pratstick/persona-driven-doc-intel/actions/workflows/ci.yml/badge.svg)](https://github.com/pratstick/persona-driven-doc-intel/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Docker](https://img.shields.io/badge/docker-CPU--only%2C%20offline-informational)
 
-Originally developed for **Adobe India Hackathon (Challenge 1B)**, this system integrates document layout analysis (YOLOv11 DocLayNet) with dense semantic search (Sentence Transformers MRL) and features both a **high-throughput containerized CLI pipeline** and an **interactive lightweight Web UI**.
+Given a set of PDFs, a **persona** ("Financial Risk Analyst") and a **job-to-be-done** ("evaluate debt maturities and covenants"), this system finds the sections that matter most to that person, ranks them, and pulls out the single most relevant paragraph from each.
 
----
+Built for **Adobe India Hackathon, Challenge 1B**. It runs fully offline on CPU inside Docker (`--network none`) and also ships a small web UI for interactive use.
 
-## Interactive Web UI
+**Highlights**
 
-The repository includes a self-contained, lightweight Web interface with zero frontend dependencies (pure HTML/CSS/JS served via Flask).
+- Two-stage pipeline: a YOLOv11 vision model finds headings, then semantic embeddings rank the sections and paragraphs under them.
+- Runs offline on CPU in Docker. The ML libraries load lazily, so the logic is tested in CI without torch or model weights.
+- Sections follow the document's headings, not its pages, so they can cross page breaks and several can share a page.
+- The web UI uses the full pipeline when the models are present and a BM25 engine when they are not, and labels which one produced each result.
 
-| Ranked Sections View | JSON Payload Inspector |
+| Ranked sections | JSON output |
 | :---: | :---: |
-| ![Ranked Sections View](docs/screenshots/ranked_sections.png) | ![JSON Payload View](docs/screenshots/json_payload.png) |
+| ![Ranked sections view](docs/screenshots/ranked_sections.png) | ![JSON output view](docs/screenshots/json_payload.png) |
 
 ---
 
-## Key Features
-
-- **Persona & Intent-Aware Ranking:** Concatenates user persona and task intent into semantic vector queries to prioritize sections that matter most to the specific stakeholder (e.g., Financial Risk Analyst vs. Cybersecurity Auditor).
-- **Integrated Layout & Outline Detection (1A Processing):** Leverages a YOLOv11s DocLayNet model to detect page titles, Section-headers, and hierarchy ($H_1, H_2, H_3$) directly from document pixmaps.
-- **Batched Multi-Page Inference:** Executes document layout detection across all pages of a PDF in unified batches, minimizing GPU/CPU context switches.
-- **Resource-Constrained Optimization:** Utilizes `static-similarity-mrl-multilingual-v1`, an embedding model with Matryoshka Representation Learning (MRL) and static embeddings optimized for asymmetric search under constrained CPU and RAM limits.
-- **Deep Subsection Refinement:** Extracts and re-ranks individual paragraphs within top-ranked sections, stripping bullet noise to surface high-signal excerpts.
-- **Dual Runtime Support:**
-  - **Full ML Engine:** YOLOv11 + PyMuPDF + Sentence Transformers inside Docker.
-  - **Instant Local Fallback:** Pure-Python BM25 + PyPDF engine in `app.py` for immediate execution without downloading multi-gigabyte PyTorch binaries.
-
----
-
-## Architecture & Pipeline
+## How it works
 
 ```mermaid
-flowchart TD
-    PDFs["Input PDFs\n(input/PDFs)"] --> LayoutEngine["YOLOv11 DocLayNet\n(Page Layout Analysis)"]
-    PDFs --> TextExtractor["PyMuPDF / Text Extraction"]
-    
-    LayoutEngine --> OutlineGen["In-Memory Outline Generator\n(H1, H2, H3 Detection)"]
-    TextExtractor --> Chunking["Document Section Chunking"]
-    OutlineGen --> Chunking
-    
-    UserIntent["User Intent\n(Persona + Job-to-be-Done)"] --> QueryGen["Semantic Query Formulation"]
-    
-    Chunking --> CorpusEnc["Corpus Embedding\n(MRL Transformer / BM25)"]
-    QueryGen --> QueryEnc["Query Embedding"]
-    
-    CorpusEnc --> DenseSearch["Vector Semantic Search\n(Cosine Similarity Ranking)"]
-    QueryEnc --> DenseSearch
-    
-    DenseSearch --> TopK["Top-K Ranked Sections"]
-    TopK --> SubAnalysis["Subsection Paragraph Refinement\n(Granular Semantic Scoring)"]
-    
-    SubAnalysis --> JSONOut["Final JSON Specification\n(Metadata + Ranked Sections + Excerpts)"]
-    SubAnalysis --> WebUI["Interactive Web UI Dashboard"]
+flowchart LR
+    PDF[PDFs] --> R[Render pages<br/>72 dpi]
+    R --> Y[YOLOv11s DocLayNet<br/>title + section-header boxes]
+    PDF --> T[PyMuPDF<br/>text spans and blocks]
+    Y --> H[Heading text + H1-H3 levels<br/>from font size / weight]
+    T --> H
+    H --> S[Sections = text between<br/>consecutive headings]
+    T --> S
+    Q[Persona + job] --> E[Static MRL embeddings]
+    S --> E
+    E --> K[Cosine ranking<br/>top 10 sections]
+    K --> P[Paragraph re-ranking<br/>top 5 sections]
+    P --> J[Challenge JSON]
 ```
+
+1. **Layout analysis.** Every page is rendered and passed through a YOLOv11s model fine-tuned on [DocLayNet](https://github.com/DS4SD/DocLayNet) in a single batch. Detected `Section-header` boxes are matched to PyMuPDF text spans to recover the exact heading text. Pages are rendered at 72 dpi so model pixel coordinates line up 1:1 with PDF points.
+2. **Heading levels.** Headings are grouped by style (font size rounded to 0.5 pt, bold or not) and the groups are ranked to give H1–H3. Rounding stops tiny rendering differences from creating spurious levels.
+3. **Sectioning.** A section is everything from one heading to the next, in reading order. Sections can cross page breaks, several can share a page, and text before the first heading becomes an intro section. Documents without detectable headings fall back to one section per page.
+4. **Ranking.** `Persona: … Job: …` is embedded as one query. Each section is embedded as `title + body` with [`static-similarity-mrl-multilingual-v1`](https://huggingface.co/sentence-transformers/static-similarity-mrl-multilingual-v1), a static-embedding model that runs quickly on CPU. Sections are ranked by cosine similarity.
+5. **Refinement.** For the top 5 sections, each paragraph (a PyMuPDF text block) is scored against the same query, and the best one, with bullet characters removed, becomes `refined_text`.
+
+### Design decisions
+
+| Decision | Why |
+| :--- | :--- |
+| Detect layout with a vision model rather than font heuristics alone | Heading styles vary wildly between documents; DocLayNet covers reports, manuals, papers and forms. Font metrics are still used, but only to *order* the headings the model finds. |
+| Static embeddings rather than a transformer encoder | The challenge runs offline on CPU under a time limit. Static embeddings are a lookup plus pooling, so encoding hundreds of sections takes milliseconds. |
+| Bound sections by headings, not pages | Ranking whole pages made every heading on a page look identical and cut sections at page breaks. |
+| Load the ML libraries lazily | The text-processing logic can be unit-tested in CI without torch or model weights. |
+| BM25 fallback in the web UI | The UI still works without the ML stack: it finds headings from font size and weight, reuses the same sectioning, and ranks with BM25. Each result says which engine produced it. |
 
 ---
 
-## How to Build and Run
+## Quick start
 
-### Option 1: Interactive Web UI (Instant Local Run)
+### Docker (full pipeline, offline)
 
-Run the lightweight web interface on your host machine:
+The model weights are stored with Git LFS. Fetch them before building; the build fails with a clear message if they are missing.
 
 ```bash
-# 1. Start the Flask server
-python app.py
-
-# 2. Open in your browser
-# http://localhost:5000
+git lfs install && git lfs pull
+docker build --platform linux/amd64 -t persona-doc-intel .
 ```
 
-- Upload one or more PDFs (or click Run to test with the built-in sample financial report).
-- Choose presets (Finance, Cybersecurity, ESG, Strategy) or enter custom roles.
-- Inspect ranked sections, refined paragraphs, and export the output JSON directly.
-
----
-
-### Option 2: Containerized Batch CLI Pipeline (Docker)
-
-#### 1. Directory Structure
-
-Place your input documents and JSON request into `input/`:
+Put the challenge input in `input/`:
 
 ```
 input/
-  input.json         # Challenge input JSON (persona, job, document list)
-  PDFs/              # Directory containing target PDF files
-output/              # Output directory for results
-models/              # Model weights (tracked with Git LFS)
-  yolov11s-doclaynet.pt
-  static-similarity-mrl-multilingual-v1/
+  input.json        # persona, job_to_be_done, documents[]
+  PDFs/             # the PDFs listed in input.json
 ```
-
-#### 2. Build the Docker Image
 
 ```bash
-docker build --platform linux/amd64 -t persona-driven-doc-intel:latest .
+docker run --rm --network none \
+  -v "$(pwd)/input:/app/input" \
+  -v "$(pwd)/output:/app/output" \
+  persona-doc-intel
 ```
 
-#### 3. Run the Container
+The result is written to `output/<challenge_id>_<test_case_name>_output.json` (or `output/challenge1b_output.json` if `challenge_info` is absent).
 
-Run with `--network none` as required for offline evaluation:
+### Web UI
 
 ```bash
-docker run --rm \
-  -v "$(pwd)"/input:/app/input \
-  -v "$(pwd)"/output:/app/output \
-  --network none \
-  persona-driven-doc-intel:latest \
-  python process_pdfs_1b.py /app/input/input.json /app/output
+pip install -r requirements.txt   # full pipeline (torch, YOLO, embeddings)
+# or, for the lightweight BM25 engine only:
+pip install flask pymupdf numpy
+python app.py                     # http://localhost:5000
 ```
 
-The resulting JSON output (e.g., `challenge1b_output.json`) will be written to `output/`.
+Set `PORT` to change the port, and `HOST=0.0.0.0` to serve it from inside a container.
+
+Upload PDFs, or press **Run** with no upload to try the bundled sample report. Pick a persona preset or type your own, then view the ranked sections or copy/download the JSON.
+
+### CLI without Docker
+
+```bash
+python process_pdfs_1b.py input/input.json output/ [--pdf-dir path/to/pdfs] [--top-k 10]
+```
 
 ---
 
-## Output JSON Schema
+## Input and output
 
-The pipeline produces the standardized output format:
+<details>
+<summary><code>input.json</code></summary>
+
+```json
+{
+  "challenge_info": {"challenge_id": "round_1b_002", "test_case_name": "travel_planner"},
+  "documents": [{"filename": "South of France - Cities.pdf", "title": "Cities"}],
+  "persona": {"role": "Travel Planner"},
+  "job_to_be_done": {"task": "Plan a 4-day trip for a group of 10 college friends."}
+}
+```
+</details>
 
 ```json
 {
   "metadata": {
-    "input_documents": ["annual_report_2024.pdf"],
+    "input_documents": ["sample_quarterly_report.pdf"],
     "persona": "Financial Risk Analyst",
     "job_to_be_done": "Evaluate credit facility terms and debt maturities",
-    "processing_timestamp": "2026-11-23T10:14:00"
+    "processing_timestamp": "2026-12-03T10:14:00"
   },
   "extracted_sections": [
     {
-      "document": "annual_report_2024.pdf",
-      "page_number": 42,
-      "section_title": "Credit Facility and Debt Maturity Schedule",
+      "document": "sample_quarterly_report.pdf",
+      "page_number": 1,
+      "section_title": "3. Credit Facility and Debt Maturities",
       "importance_rank": 1
     }
   ],
   "subsection_analysis": [
     {
-      "document": "annual_report_2024.pdf",
-      "page_number": 42,
-      "refined_text": "Senior unsecured notes of $800 million are due for final repayment in November 2027. Management anticipates refinancing through long-term term loans..."
+      "document": "sample_quarterly_report.pdf",
+      "page_number": 1,
+      "refined_text": "Senior unsecured notes of $800 million mature in November 2027. ..."
     }
   ]
 }
 ```
 
+`subsection_analysis[i]` refines `extracted_sections[i]` for the top 5 sections.
+
 ---
 
-## Models and Technical Stack
+## Project layout
 
-| Component | Technology | Rationale |
-| :--- | :--- | :--- |
-| **Page Layout Detection** | YOLOv11s DocLayNet | High-speed object detection for document layout elements (Titles, Section-headers). |
-| **Text Parsing & Rendering** | PyMuPDF (`fitz`) / `pypdf` | Rapid C-level PDF parsing and page-to-image pixmap rendering. |
-| **Semantic Embeddings** | `static-similarity-mrl-multilingual-v1` | Fast CPU static embeddings using Matryoshka Representation Learning (MRL). |
-| **Ranking & Search** | `sentence-transformers.util.semantic_search` | Scalable cosine similarity matrix multiplication over corpus embeddings. |
-| **Containerization** | Docker (`python:3.10-slim`) | Self-contained, zero-network execution environment for air-gapped reproducibility. |
-| **Web Dashboard** | Flask + Vanilla HTML5/CSS3 | Zero-overhead lightweight UI with live JSON export and preset configurations. |
+```
+process_pdfs_1b.py        pipeline: layout analysis, sectioning, ranking, CLI
+app.py                    Flask web UI + BM25 fallback engine (font-based headings)
+models/                   YOLOv11s DocLayNet weights, embedding model (Git LFS)
+samples/                  demo PDF used by the web UI and tests
+scripts/make_sample_pdf.py  regenerates the demo PDF
+tests/                    pytest suite (no ML dependencies needed)
+Dockerfile                CPU-only, offline image
+```
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+pytest
+```
+
+The tests use synthetic PDFs and a deterministic keyword embedder in place of the real models. They cover heading levels, title detection, section boundaries across pages, ranking and refinement, upload sanitisation, and the LFS pointer check. CI runs them on every push.
+
+## Limitations and next steps
+
+- Scanned PDFs without a text layer produce no sections; an OCR pass (e.g. Tesseract via PyMuPDF) would fix that.
+- Sections are bounded by position on the page (top to bottom), so in two-column layouts text from the other column can fall into the wrong section. Assigning lines to columns before sectioning would fix that.
+- Heading levels come from style ranking within one document, so a document whose largest heading is an H2 will label it H1.
+- A query is a single embedding of persona + job; expanding the job into several sub-queries, or adding a cross-encoder re-ranker, would likely improve recall on multi-part tasks.
+- There is no labelled evaluation set yet; adding the hackathon's sample collections with expected rankings would allow precision@k tracking.
+
+See [approach_explanation.md](approach_explanation.md) for the short write-up submitted with the challenge.

@@ -1,175 +1,162 @@
 """
-Persona-Driven Document Intelligence - Lightweight Web UI
-Runs with native Python 3.10+ using Flask.
+Persona-Driven Document Intelligence - lightweight web UI.
+
+Uses the full YOLO + embedding pipeline when its dependencies and model weights
+are available, otherwise a pure-Python BM25 fallback (needs only flask + pypdf).
 """
 
-import os
-import sys
-import json
-import re
+import importlib.util
 import math
+import os
+import re
+import tempfile
+import threading
 import time
-from pathlib import Path
 from collections import Counter
-from flask import Flask, request, jsonify, render_template_string, send_file
+from functools import lru_cache
+from pathlib import Path
+
+from flask import Flask, jsonify, render_template_string, request
+from werkzeug.utils import secure_filename
+
+BASE_DIR = Path(__file__).resolve().parent
+SAMPLE_PDF = BASE_DIR / "samples" / "sample_quarterly_report.pdf"
 
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024  # 64MB max upload
-UPLOAD_FOLDER = Path(__file__).resolve().parent / "input" / "web_uploads"
-OUTPUT_FOLDER = Path(__file__).resolve().parent / "output"
-UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
-OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024  # 64 MB per request
 
-# Detect if full ML pipeline can be imported
-HAS_ML_PIPELINE = False
-try:
-    import fitz
-    from sentence_transformers import SentenceTransformer
-    HAS_ML_PIPELINE = True
-except ImportError:
-    HAS_ML_PIPELINE = False
+_pipeline_lock = threading.Lock()
 
 
-# Lightweight Pure-Python Fallback Pipeline using pypdf & BM25/TF-IDF
+def ml_pipeline_available() -> bool:
+    """True when the ML libraries are installed and the model weights are present."""
+    if not all(importlib.util.find_spec(m) for m in ("pymupdf", "sentence_transformers", "ultralytics")):
+        return False
+    from process_pdfs_1b import embed_model_available, yolo_model_available
+
+    return yolo_model_available() and embed_model_available()
+
+
+HAS_ML_PIPELINE = ml_pipeline_available()
+
+
+@lru_cache(maxsize=1)
+def get_models():
+    """Load YOLO + embedding models once per process."""
+    from process_pdfs_1b import load_models
+
+    return load_models()
+
+
+# --------------------------------------------------------------------------- #
+# Lightweight fallback: pypdf text + BM25
+# --------------------------------------------------------------------------- #
+_TOKEN_RE = re.compile(r"\b\w{3,}\b")
+
+
+def tokenize(text):
+    return _TOKEN_RE.findall(text.lower())
+
+
 def extract_text_pypdf(pdf_path):
     import pypdf
+
     reader = pypdf.PdfReader(str(pdf_path))
-    pages = []
-    for i, page in enumerate(reader.pages):
-        text = page.extract_text() or ""
-        pages.append({"page": i + 1, "text": text.strip()})
-    return pages
+    return [{"page": i + 1, "text": (page.extract_text() or "").strip()} for i, page in enumerate(reader.pages)]
 
 
-def light_bm25_score(query_tokens, doc_tokens, avg_doc_len, doc_count, doc_freqs, k1=1.5, b=0.75):
+def bm25_score(query_tokens, doc_tokens, avg_doc_len, doc_count, doc_freqs, k1=1.5, b=0.75):
+    counts = Counter(doc_tokens)
+    norm = k1 * (1.0 - b + b * len(doc_tokens) / (avg_doc_len or 1.0))
     score = 0.0
-    doc_len = len(doc_tokens)
-    token_counts = Counter(doc_tokens)
     for q in query_tokens:
-        if q not in token_counts:
-            continue
-        df = doc_freqs.get(q, 1)
-        idf = math.log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
-        tf = token_counts[q]
-        denom = tf + k1 * (1.0 - b + b * (doc_len / (avg_doc_len or 1.0)))
-        score += idf * (tf * (k1 + 1.0)) / denom
+        tf = counts.get(q)
+        if tf:
+            df = doc_freqs.get(q, 1)
+            idf = math.log((doc_count - df + 0.5) / (df + 0.5) + 1.0)
+            score += idf * tf * (k1 + 1.0) / (tf + norm)
     return score
 
 
-def process_with_fallback(pdf_paths, persona, job):
-    all_chunks = []
-    for pdf_path in pdf_paths:
-        filename = Path(pdf_path).name
-        pages = extract_text_pypdf(pdf_path)
-        for p in pages:
-            text = p["text"]
-            if not text:
-                continue
-            # Split into heading candidates and paragraphs
-            lines = [line.strip() for line in text.split("\n") if line.strip()]
-            first_line = lines[0] if lines else f"Page {p['page']} Overview"
-            title = first_line[:80]
-            all_chunks.append({
-                "document": filename,
+def _sections_pymupdf(pdf_path):
+    """Heading-bounded sections using font heuristics (no YOLO needed)."""
+    import pymupdf
+
+    from process_pdfs_1b import build_sections, heuristic_outline
+
+    with pymupdf.open(pdf_path) as doc:
+        outline = heuristic_outline(doc)
+        return build_sections(doc, outline["outline"], Path(pdf_path).name, outline["title"])
+
+
+def _sections_pypdf(pdf_path):
+    """One section per page; paragraphs approximated by lines."""
+    sections = []
+    for p in extract_text_pypdf(pdf_path):
+        lines = [ln.strip() for ln in p["text"].split("\n") if ln.strip()]
+        if lines:
+            sections.append({
+                "doc_name": Path(pdf_path).name,
                 "page": p["page"],
-                "section_title": title,
-                "text": text
+                "section_title": lines[0][:80],
+                "section_text": "\n".join(lines),
+                "paragraphs": lines[1:] or lines,
             })
+    return sections
 
-    if not all_chunks:
-        return {"metadata": {"input_documents": [Path(p).name for p in pdf_paths], "persona": persona, "job_to_be_done": job}, "extracted_sections": [], "subsection_analysis": []}
 
-    query_str = f"{persona} {job}".lower()
-    query_tokens = [w for w in re.findall(r'\b\w{3,}\b', query_str)]
+def process_with_fallback(pdf_paths, persona, job, top_k=10, refine_k=5):
+    use_pymupdf = all(importlib.util.find_spec(m) for m in ("pymupdf", "numpy"))
+    extract = _sections_pymupdf if use_pymupdf else _sections_pypdf
+    corpus = [s for p in pdf_paths for s in extract(p)]
 
-    tokenized_docs = [[w for w in re.findall(r'\b\w{3,}\b', c["text"].lower())] for c in all_chunks]
-    doc_count = len(tokenized_docs)
-    avg_len = sum(len(d) for d in tokenized_docs) / (doc_count or 1)
+    query_tokens = tokenize(f"{persona} {job}")
+    tokens = [tokenize(f"{c['section_title']} {c['section_text']}") for c in corpus]
+    doc_freqs = Counter(t for toks in tokens for t in set(toks))
+    avg_len = sum(map(len, tokens)) / (len(tokens) or 1)
+    scores = [bm25_score(query_tokens, toks, avg_len, len(tokens), doc_freqs) for toks in tokens]
+    ranked = sorted(range(len(corpus)), key=lambda i: -scores[i])[:top_k]
 
-    doc_freqs = Counter()
-    for d in tokenized_docs:
-        doc_freqs.update(set(d))
-
-    scored = []
-    for i, chunk in enumerate(all_chunks):
-        score = light_bm25_score(query_tokens, tokenized_docs[i], avg_len, doc_count, doc_freqs)
-        scored.append((score, chunk))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-
-    extracted_sections = []
-    subsection_analysis = []
-
-    for rank, (score, chunk) in enumerate(scored[:10]):
-        extracted_sections.append({
-            "document": chunk["document"],
-            "page_number": chunk["page"],
-            "section_title": chunk["section_title"],
-            "importance_rank": rank + 1
+    sections, subsections = [], []
+    for rank, i in enumerate(ranked, start=1):
+        c = corpus[i]
+        sections.append({
+            "document": c["doc_name"],
+            "page_number": c["page"],
+            "section_title": c["section_title"],
+            "importance_rank": rank,
         })
-
-        if rank < 5:
-            paras = [p.strip() for p in chunk["text"].split("\n\n") if len(p.strip()) > 30]
-            if not paras:
-                paras = [chunk["text"][:300]]
-            best_para = paras[0]
-            best_para_score = -1
-            for para in paras:
-                p_tokens = [w for w in re.findall(r'\b\w{3,}\b', para.lower())]
-                p_score = sum(1 for q in query_tokens if q in p_tokens)
-                if p_score > best_para_score:
-                    best_para_score = p_score
-                    best_para = para
-
-            subsection_analysis.append({
-                "document": chunk["document"],
-                "page_number": chunk["page"],
-                "refined_text": best_para.strip()
-            })
+        if rank <= refine_k:
+            paras = [p for p in c["paragraphs"] if len(p) >= 40] or c["paragraphs"]
+            para_tokens = [tokenize(p) for p in paras]
+            para_avg = sum(map(len, para_tokens)) / (len(para_tokens) or 1)
+            best = max(
+                range(len(paras)),
+                key=lambda j: bm25_score(query_tokens, para_tokens[j], para_avg, len(paras), doc_freqs),
+            )
+            subsections.append({"document": c["doc_name"], "page_number": c["page"], "refined_text": paras[best]})
 
     return {
         "metadata": {
             "input_documents": [Path(p).name for p in pdf_paths],
             "persona": persona,
             "job_to_be_done": job,
-            "engine": "Fast-Local-BM25 (Light Fallback)",
-            "processing_timestamp": time.strftime("%Y-%m-%dT%H:%M:%S")
+            "engine": "BM25 fallback (" + ("PyMuPDF sections" if use_pymupdf else "pypdf pages") + ")",
+            "processing_timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         },
-        "extracted_sections": extracted_sections,
-        "subsection_analysis": subsection_analysis
+        "extracted_sections": sections,
+        "subsection_analysis": subsections,
     }
 
 
-# Create a sample PDF if none exists
-def ensure_sample_pdf():
-    sample_path = UPLOAD_FOLDER / "sample_quarterly_report.pdf"
-    if not sample_path.exists() or sample_path.stat().st_size < 500:
-        pdf_content = (
-            b"%PDF-1.4\n"
-            b"1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj\n"
-            b"2 0 obj <</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>> endobj\n"
-            b"3 0 obj <</Type /Page /Parent 2 0 R /Resources <</Font <</F1 5 0 R>>>> /MediaBox [0 0 612 792] /Contents 6 0 R>> endobj\n"
-            b"4 0 obj <</Type /Page /Parent 2 0 R /Resources <</Font <</F1 5 0 R>>>> /MediaBox [0 0 612 792] /Contents 7 0 R>> endobj\n"
-            b"5 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> endobj\n"
-            b"6 0 obj <</Length 350>> stream\n"
-            b"BT\n/F1 16 Tf 50 720 Td (1. Executive Summary & Liquidity Position) Tj\n"
-            b"/F1 11 Tf 0 -25 Td (The corporation maintained total available liquidity of $4.2 billion as of Q3.) Tj\n"
-            b"0 -18 Td (Credit facilities remain undrawn with $1.5 billion in committed revolving credit lines.) Tj\n"
-            b"0 -18 Td (Debt covenants require maintaining a minimum consolidated interest coverage ratio of 3.0x.) Tj\n"
-            b"0 -18 Td (Working capital management and operational efficiency provided positive operating cash flows.) Tj\n"
-            b"ET\nendstream\nendobj\n"
-            b"7 0 obj <</Length 360>> stream\n"
-            b"BT\n/F1 16 Tf 50 720 Td (2. Credit Facility and Debt Maturity Schedule) Tj\n"
-            b"/F1 11 Tf 0 -25 Td (Senior unsecured notes of $800 million are due for final repayment in November 2027.) Tj\n"
-            b"0 -18 Td (Management anticipates refinancing through long-term term loans subject to market rates.) Tj\n"
-            b"0 -18 Td (Liquidity ratios reflect strong debt service capability and sustainable leverage ratios.) Tj\n"
-            b"0 -18 Td (The company complies with all restrictive debt covenants and reporting milestones.) Tj\n"
-            b"ET\nendstream\nendobj\n"
-            b"xref\n0 8\n0000000000 65535 f \n"
-            b"trailer <</Size 8 /Root 1 0 R>>\nstartxref\n800\n%%EOF\n"
-        )
-        sample_path.write_bytes(pdf_content)
-    return sample_path
+def run_full_pipeline(pdf_paths, persona, job):
+    from process_pdfs_1b import run_pipeline
+
+    with _pipeline_lock:  # one model load; models are not guaranteed thread-safe
+        yolo_model, embed_model = get_models()
+        result = run_pipeline(pdf_paths, persona, job, yolo_model, embed_model)
+    result["metadata"]["engine"] = "YOLOv11 DocLayNet + MRL embeddings"
+    return result
 
 
 HTML_TEMPLATE = """
@@ -272,7 +259,7 @@ HTML_TEMPLATE = """
                 </div>
             </div>
             <div class="engine-tag">
-                {{ "YOLO + MRL Transformer" if has_ml else "Lightweight Pure-Python Engine" }}
+                {{ "YOLO + MRL Transformer" if has_ml else "BM25 Fallback Engine" }}
             </div>
         </header>
 
@@ -372,7 +359,7 @@ HTML_TEMPLATE = """
             selectedFiles.forEach((f, i) => {
                 const item = document.createElement('div');
                 item.className = 'file-item';
-                item.innerHTML = `<span>📄 ${f.name}</span><span>${(f.size/1024).toFixed(0)} KB</span>`;
+                item.innerHTML = `<span>📄 ${escapeHtml(f.name)}</span><span>${(f.size/1024).toFixed(0)} KB</span>`;
                 list.appendChild(item);
             });
         }
@@ -402,7 +389,7 @@ HTML_TEMPLATE = """
             e.preventDefault();
             const submitBtn = document.getElementById('submitBtn');
             const btnText = document.getElementById('btnText');
-            
+
             const formData = new FormData();
             formData.append('persona', document.getElementById('persona').value);
             formData.append('job', document.getElementById('job').value);
@@ -438,18 +425,22 @@ HTML_TEMPLATE = """
             const container = document.getElementById('sectionsView');
             container.innerHTML = '';
 
-            const subMap = {};
-            (data.subsection_analysis || []).forEach(sub => {
-                const key = `${sub.document}_p${sub.page_number}`;
-                subMap[key] = sub.refined_text;
-            });
+            // subsection_analysis[i] refines extracted_sections[i] (top sections only)
+            const subs = data.subsection_analysis || [];
 
-            (data.extracted_sections || []).forEach(sec => {
+            if (data.metadata && data.metadata.warning) {
+                const warn = document.createElement('div');
+                warn.className = 'refined-box';
+                warn.style.borderLeftColor = '#d97706';
+                warn.textContent = data.metadata.warning;
+                container.appendChild(warn);
+            }
+
+            (data.extracted_sections || []).forEach((sec, i) => {
                 const item = document.createElement('div');
                 item.className = 'rank-item';
                 const isTop = sec.importance_rank <= 3;
-                const subKey = `${sec.document}_p${sec.page_number}`;
-                const refinedText = subMap[subKey];
+                const refinedText = subs[i] && subs[i].refined_text;
 
                 item.innerHTML = `
                     <div class="rank-top">
@@ -458,7 +449,7 @@ HTML_TEMPLATE = """
                     </div>
                     <div class="rank-meta">
                         <span>📁 ${escapeHtml(sec.document)}</span>
-                        <span>📄 Page ${sec.page_number}</span>
+                        <span>📄 Page ${escapeHtml(String(sec.page_number))}</span>
                     </div>
                     ${refinedText ? `<div class="refined-box"><strong>Refined Subsection:</strong> ${escapeHtml(refinedText)}</div>` : ''}
                 `;
@@ -498,65 +489,60 @@ HTML_TEMPLATE = """
 def index():
     return render_template_string(HTML_TEMPLATE, has_ml=HAS_ML_PIPELINE)
 
+
+def _save_uploads(files, dest: Path):
+    """Save uploaded PDFs under sanitized, unique names inside `dest`."""
+    paths = []
+    for f in files:
+        name = secure_filename(f.filename or "")
+        if not name.lower().endswith(".pdf"):
+            continue
+        path = dest / name
+        n = 1
+        while path.exists():
+            path = dest / f"{Path(name).stem}_{n}.pdf"
+            n += 1
+        f.save(path)
+        paths.append(path)
+    return paths
+
+
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     persona = request.form.get("persona", "").strip()
     job = request.form.get("job", "").strip()
     if not persona or not job:
-        return jsonify({"error": "Persona and Job are required"}), 400
+        return jsonify({"error": "Persona and job are required."}), 400
 
-    uploaded_files = request.files.getlist("pdfs")
-    saved_pdf_paths = []
+    uploads = [f for f in request.files.getlist("pdfs") if f.filename]
+    with tempfile.TemporaryDirectory(prefix="docintel_") as tmp:
+        pdf_paths = _save_uploads(uploads, Path(tmp))
+        if uploads and not pdf_paths:
+            return jsonify({"error": "Only .pdf files are supported."}), 400
+        pdf_paths = pdf_paths or [SAMPLE_PDF]
+        try:
+            if HAS_ML_PIPELINE:
+                try:
+                    return jsonify(run_full_pipeline(pdf_paths, persona, job))
+                except Exception as e:  # degrade gracefully, but say so
+                    app.logger.exception("Full pipeline failed; using fallback")
+                    result = process_with_fallback(pdf_paths, persona, job)
+                    result["metadata"]["warning"] = f"Full pipeline failed ({type(e).__name__}); used fallback."
+                    return jsonify(result)
+            return jsonify(process_with_fallback(pdf_paths, persona, job))
+        except Exception as e:
+            app.logger.exception("Analysis failed")
+            return jsonify({"error": f"Could not process the PDFs: {type(e).__name__}: {e}"}), 500
 
-    for f in uploaded_files:
-        if f and f.filename and f.filename.lower().endswith(".pdf"):
-            save_path = UPLOAD_FOLDER / f.filename
-            f.save(str(save_path))
-            saved_pdf_paths.append(save_path)
 
-    # If no files uploaded, use demo sample PDF
-    if not saved_pdf_paths:
-        sample_path = ensure_sample_pdf()
-        saved_pdf_paths.append(sample_path)
-
-    # Process using full pipeline if available, otherwise fallback
-    try:
-        if HAS_ML_PIPELINE:
-            from process_pdfs_1b import (
-                load_yolo_model, process_pdf_1a, create_corpus_from_pdfs,
-                encode_query_and_corpus, retrieve_and_rank_sections
-            )
-            BASE_DIR = Path(__file__).resolve().parent
-            yolo_path = BASE_DIR / 'models' / 'yolov11s-doclaynet.pt'
-            yolo_model = load_yolo_model(str(yolo_path))
-            outline_data_map = {}
-            for pdf_file in saved_pdf_paths:
-                outline_data_map[pdf_file.name] = process_pdf_1a(pdf_file, yolo_model)
-            corpus = create_corpus_from_pdfs(saved_pdf_paths, outline_data_map)
-            model_dir = BASE_DIR / 'models' / 'static-similarity-mrl-multilingual-v1'
-            model = SentenceTransformer(str(model_dir))
-            q_emb, c_emb = encode_query_and_corpus(persona, job, corpus, model)
-            sections, sub_analysis = retrieve_and_rank_sections(q_emb, c_emb, corpus, model)
-            result = {
-                "metadata": {
-                    "input_documents": [p.name for p in saved_pdf_paths],
-                    "persona": persona,
-                    "job_to_be_done": job,
-                    "engine": "Full YOLOv11 + MRL SentenceTransformer",
-                    "processing_timestamp": time.strftime("%Y-%m-%dT%H:%M:%S")
-                },
-                "extracted_sections": sections,
-                "subsection_analysis": sub_analysis
-            }
-        else:
-            result = process_with_fallback(saved_pdf_paths, persona, job)
-
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+@app.errorhandler(413)
+def too_large(_e):
+    return jsonify({"error": "Upload too large (64 MB max)."}), 413
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
+    host = os.environ.get("HOST", "127.0.0.1")  # set HOST=0.0.0.0 inside a container
+    print(f"Engine: {'full ML pipeline' if HAS_ML_PIPELINE else 'BM25 fallback'}")
     print(f"Starting DocIntel Web UI on http://localhost:{port}")
-    app.run(host="127.0.0.1", port=port, debug=False)
+    app.run(host=host, port=port, debug=False)

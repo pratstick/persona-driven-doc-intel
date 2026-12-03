@@ -8,3 +8,4 @@ venv/
 .venv/
 .pytest_cache/
 SKILL.md
+.ruff_cache/
