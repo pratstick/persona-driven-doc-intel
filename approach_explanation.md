@@ -8,7 +8,7 @@ The core of this solution is a modular "Retrieve & Rank" pipeline, designed to s
 
 1.  **Integrated 1A Processing (Outline Generation)**: Before persona-driven analysis, the system first processes all input PDFs to extract their structured outlines (titles, H1, H2, H3 headings) using a YOLO-based model. This outline data is generated in-memory and used to define precise section boundaries within the documents.
 
-2.  **Ingestion & Chunking**: PDFs are processed using `PyMuPDF` to extract text. The in-memory structured outlines are used to define precise section boundaries. Each identified section, along with its text content, document name, page number, and title, forms a "document chunk" in our corpus.
+2.  **Ingestion & Chunking**: PDFs are processed using `PyMuPDF` to extract text blocks in reading order. Each section runs from one detected heading to the next, so a section can span pages and several sections can share a page. Text before the first heading becomes an introductory section. Each section, with its paragraphs, document name, page number, and title, forms a "document chunk" in our corpus.
 
 3.  **Query Formulation**: The user's high-level need, expressed through the `Persona` and `Job-to-be-Done`, is translated into a single, potent semantic query. This is achieved by concatenating the persona and job descriptions.
 
