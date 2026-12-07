@@ -9,3 +9,4 @@ venv/
 .pytest_cache/
 SKILL.md
 .ruff_cache/
+/capstone_submission/
